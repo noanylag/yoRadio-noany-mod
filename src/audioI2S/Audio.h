@@ -292,6 +292,7 @@ class Audio {
     uint32_t               ogg_correctResumeFilePos();
     int32_t                flac_correctResumeFilePos();
     int32_t                mp3_correctResumeFilePos();
+    int32_t                aac_correctResumeFilePos();
     int32_t                wav_correctResumeFilePos();
     uint8_t                determineCodec(uint8_t presumed_codec);
     bool                   get_info();

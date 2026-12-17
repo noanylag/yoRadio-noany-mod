@@ -8,6 +8,13 @@
 #include "netserver.h"
 #include "../pluginsManager/pluginsManager.h"
 
+// === FADER: сброс таймера при активности пользователя (см. main.cpp) ===
+#if (BRIGHTNESS_PIN!=255)
+  extern void faderReset();
+extern volatile bool waitingForPlayerExitFade;
+#endif
+// === /FADER ===
+
 long encOldPosition  = 0;
 long enc2OldPosition  = 0;
 int lpId = -1;
@@ -17,11 +24,92 @@ int lpId = -1;
 #endif
 
 #define ISPUSHBUTTONS BTN_LEFT!=255 || BTN_CENTER!=255 || BTN_RIGHT!=255 || ENC_BTNB!=255 || BTN_UP!=255 || BTN_DOWN!=255 || ENC2_BTNB!=255 || BTN_MODE!=255
-#if ISPUSHBUTTONS
+#if ISPUSHBUTTONS || POWER_BUTTON_PIN!=255
 #include "../OneButton/OneButton.h"
+#endif
+#if ISPUSHBUTTONS
 OneButton button[] {{BTN_LEFT, true, BTN_INTERNALPULLUP}, {BTN_CENTER, true, BTN_INTERNALPULLUP}, {BTN_RIGHT, true, BTN_INTERNALPULLUP}, {ENC_BTNB, true, ENC_INTERNALPULLUP}, {BTN_UP, true, BTN_INTERNALPULLUP}, {BTN_DOWN, true, BTN_INTERNALPULLUP}, {ENC2_BTNB, true, ENC2_INTERNALPULLUP}, {BTN_MODE, true, BTN_INTERNALPULLUP}};
 constexpr uint8_t nrOfButtons = sizeof(button) / sizeof(button[0]);
 #endif
+#if POWER_BUTTON_PIN!=255
+OneButton powerButton{POWER_BUTTON_PIN, POWER_BUTTON_ACTIVE_LOW, POWER_BUTTON_PULLUP};
+#endif
+#if POWER_PIN!=255
+static_assert(POWER_ACTIVE_LEVEL == HIGH || POWER_ACTIVE_LEVEL == LOW,
+              "POWER_ACTIVE_LEVEL must be HIGH or LOW");
+static bool powerOutputEnabled = POWER_DEFAULT_ON;
+
+static void togglePowerOutput() {
+  powerOutputEnabled = !powerOutputEnabled;
+  const uint8_t inactiveLevel = POWER_ACTIVE_LEVEL == HIGH ? LOW : HIGH;
+  digitalWrite(POWER_PIN, powerOutputEnabled ? POWER_ACTIVE_LEVEL : inactiveLevel);
+}
+#endif
+
+static void cycleSdPlaylistView() {
+#if SDC_CS!=255
+  if (config.getMode() != PM_SDCARD) return;
+
+  if (display.mode() != STATIONS) {
+    config.sdPlaylistSelectMode = false;
+    display.currentPlItem = config.lastStation();
+    display.resetQueue();
+    display.putRequest(NEWMODE, STATIONS);
+    display.putRequest(DRAWPLAYLIST, display.currentPlItem);
+    return;
+  }
+
+  if (!config.sdPlaylistSelectMode) {
+    if (config.sdPlaylistCount() == 0) return;
+    config.sdPlaylistSelectMode = true;
+    display.currentPlItem = config.store.lastSdPlaylist + 1;
+    display.resetQueue();
+    display.putRequest(DRAWPLAYLIST, display.currentPlItem);
+    return;
+  }
+
+  config.sdPlaylistSelectMode = false;
+  display.currentPlItem = config.lastStation();
+  display.resetQueue();
+  display.putRequest(NEWMODE, PLAYER);
+#endif
+}
+
+static void toggleSdPlaylistSelectMode() {
+#if SDC_CS!=255
+  if (config.getMode() != PM_SDCARD) return;
+  const bool inStations = display.mode() == STATIONS;
+  config.sdPlaylistSelectMode = inStations ? !config.sdPlaylistSelectMode : true;
+  display.currentPlItem = config.sdPlaylistSelectMode
+      ? config.store.lastSdPlaylist + 1 : config.lastStation();
+  display.resetQueue();
+  if (!inStations) display.putRequest(NEWMODE, STATIONS);
+  display.putRequest(DRAWPLAYLIST, display.currentPlItem);
+#endif
+}
+
+static void navigateSdPlaylist(bool next) {
+#if SDC_CS!=255
+  if (config.getMode() != PM_SDCARD) return;
+  const uint16_t count = config.sdPlaylistCount();
+  if (count == 0) return;
+
+  if (!config.sdPlaylistSelectMode || display.mode() != STATIONS) {
+    config.sdPlaylistSelectMode = true;
+    display.currentPlItem = config.store.lastSdPlaylist + 1;
+    display.resetQueue();
+    display.putRequest(NEWMODE, STATIONS);
+  }
+
+  int playlist = display.currentPlItem + (next ? 1 : -1);
+  if (playlist < 1) playlist = count;
+  if (playlist > count) playlist = 1;
+  display.currentPlItem = playlist;
+  display.putRequest(DRAWPLAYLIST, playlist);
+#else
+  (void)next;
+#endif
+}
 
 #if ENC_HALFQUARD==false
 #define ENCODER_STEPS 4
@@ -66,6 +154,23 @@ uint8_t irVolRepeat = 0;
 const uint16_t kMinUnknownSize = 12;
 #define LEGACY_TIMING_INFO false
 
+void irUpDown(bool down) {
+  const bool upDownSkipStations = config.store.skipPlaylistUpDown || ENC2_BTNL != 255;
+  if (display.mode() == STATIONS) {
+    if (upDownSkipStations) {
+      controlsEvent(down);
+    } else {
+      player.stepVol(!down);
+    }
+    return;
+  }
+  if (display.mode() == PLAYER && upDownSkipStations) {
+    if (down) player.next(); else player.prev();
+    return;
+  }
+  controlsEvent(!down);
+}
+
 IRrecv irrecv(IR_PIN, IR_BUFSIZE, IR_TIMEOUT, true);
 decode_results irResults;
 #endif
@@ -85,7 +190,25 @@ void IRAM_ATTR readEncoder2ISR()
 }
 #endif
 
+static volatile bool controlsTaskIsRunning = false;
+
+static void controlsTask(void *parameter) {
+  (void)parameter;
+  for (;;) {
+    loopControls();
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
 void initControls() {
+#if defined(BLUETOOTH_ENABLED) && BLUETOOTH_ENABLED
+  pinMode(BLUETOOTH_PIN, OUTPUT);
+  digitalWrite(BLUETOOTH_PIN, !BLUETOOTH_ACTIVE_LEVEL);
+#if defined(BLUETOOTH_ACTIVITY_PIN) && BLUETOOTH_ACTIVITY_PIN != 255
+  pinMode(BLUETOOTH_ACTIVITY_PIN,
+          BLUETOOTH_ACTIVITY_ACTIVE_LEVEL == HIGH ? INPUT_PULLDOWN : INPUT_PULLUP);
+#endif
+#endif
   
 #if ENC_BTNL!=255
   encoder.begin();
@@ -120,6 +243,17 @@ void initControls() {
     button[i].setPressTicks(BTN_PRESS_TICKS);
   }
 #endif
+#if POWER_PIN!=255
+  const uint8_t inactiveLevel = POWER_ACTIVE_LEVEL == HIGH ? LOW : HIGH;
+  digitalWrite(POWER_PIN, powerOutputEnabled ? POWER_ACTIVE_LEVEL : inactiveLevel);
+  pinMode(POWER_PIN, OUTPUT);
+#endif
+#if POWER_BUTTON_PIN!=255
+  powerButton.setClickTicks(BTN_CLICK_TICKS);
+  powerButton.attachClick([]() {
+    togglePowerOutput();
+  });
+#endif
 #if (TS_MODEL!=TS_MODEL_UNDEFINED) && (DSP_MODEL!=DSP_DUMMY)
   touchscreen.init(display.width(), display.height());
 #endif
@@ -132,6 +266,15 @@ void initControls() {
   irrecv.setTolerance(config.store.irtlp);
   irrecv.enableIRIn();
 #endif // IR_PIN!=255
+  BaseType_t taskResult = xTaskCreate(controlsTask, "controls", 4096, nullptr, 1, nullptr);
+  controlsTaskIsRunning = taskResult == pdPASS;
+  if (!controlsTaskIsRunning) {
+    Serial.printf("##[ERROR]#\tFailed to create controls task (%d)\n", (int)taskResult);
+  }
+}
+
+bool controlsTaskStarted() {
+  return controlsTaskIsRunning;
 }
 
 void loopControls() {
@@ -155,6 +298,9 @@ void loopControls() {
     }
   }
 #endif
+#if POWER_BUTTON_PIN!=255
+  powerButton.tick();
+#endif
 #if IR_PIN!=255
   irLoop();
 #endif
@@ -169,6 +315,11 @@ void encodersLoop(yoEncoder *enc, bool first){
   int8_t encoderDelta = enc->encoderChanged();
   if (encoderDelta!=0)
   {
+    // === FADER: сброс таймера при вращении энкодера ===
+    #if (BRIGHTNESS_PIN!=255)
+      faderReset();
+    #endif
+    // === /FADER ===
     uint8_t encBtnState = digitalRead(first?ENC_BTNB:ENC2_BTNB);
 #   if defined(DUMMYDISPLAY) && !defined(USE_NEXTION)
     first = first?(first && encBtnState):(!encBtnState);
@@ -235,63 +386,153 @@ void irNumber(uint8_t num) {
 
 void irLoop() {
   if (irrecv.decode(&irResults)) {
+    // === FADER: сброс таймера при любом ИК-событии ===
+    #if (BRIGHTNESS_PIN!=255)
+      if (!config.bluetoothActive) faderReset();
+    #endif
+    // === /FADER ===
     if(irResults.value<256) return;
-    if (netserver.irRecordEnable) {
+    if (netserver.irRecordEnable && !config.bluetoothActive) {
       Serial.print(resultToHumanReadableBasic(&irResults));
       Serial.println("--------------------------");
-      config.ircodes.irVals[config.irindex][config.irchck]=irResults.value;
+      config.setIrCode(config.irindex, config.irchck, irResults.value);
       netserver.irToWs(typeToString(irResults.decode_type, irResults.repeat).c_str(), irResults.value);
       return;
     }
-    if (!irResults.repeat/* && irResults.command!=0*/) {
+    if (config.bluetoothActive || !irResults.repeat/* && irResults.command!=0*/) {
       irVolRepeat = 0;
     }
-    switch (irVolRepeat) {
-      case 1: {
-          controlsEvent(display.mode() == STATIONS ? false : true);
-          break;
-        }
-      case 2: {
-          controlsEvent(display.mode() == STATIONS ? true : false);
-          break;
+    if (!config.bluetoothActive) {
+        switch (irVolRepeat) {
+          case 1: {
+              irUpDown(false);
+              break;
+            }
+          case 2: {
+              irUpDown(true);
+              break;
+            }
         }
     }
-    for(int target=0; target<17; target++){
+    static uint64_t lastIrKey = 0;
+    if (irResults.repeat && irResults.value == kRepeat) {
+      if (display.mode() == STATIONS && !config.bluetoothActive &&
+            lastIrKey != 0 &&
+            (network.status == CONNECTED || network.status == SDREADY)) {
+        for (int target = 0; target < IR_BUTTON_COUNT; target++) {
+            bool handled = false;
+            for (int j = 0; j < 3; j++) {
+              if (config.irCode(target, j) != lastIrKey) continue;
+              const uint8_t action = config.irAction(target);
+              if (action == IR_PREV || action == IR_NEXT) {
+                controlsEvent(action == IR_NEXT);
+              }
+              handled = true;
+              break;
+            }
+            if (handled) break;
+        }
+      }
+      return;
+    }
+    if (!irResults.repeat) {
+      lastIrKey = irResults.value;
+    }
+    for(int target=0; target<IR_BUTTON_COUNT; target++){
       for(int j=0; j<3; j++){
-        if(config.ircodes.irVals[target][j]==irResults.value){
-          if (network.status != CONNECTED && network.status!=SDREADY && target!=IR_AST) return;
-          if(target!=IR_AST && display.mode()==LOST) return;
-          if (display.mode() == SCREENSAVER || display.mode() == SCREENBLANK) {
-            display.putRequest(NEWMODE, PLAYER);
+        if(config.irCode(target, j)==irResults.value){
+          uint8_t action = config.irAction(target);
+          if (action == IR_NONE) {
+            target = IR_BUTTON_COUNT;
+            break;
+          }
+          if (config.getMode() == PM_SDCARD && irResults.repeat &&
+              (action == IR_HASH || action == IR_SD_PLAYLISTS || action == IR_PAUSE)) return;
+#if POWER_PIN!=255
+          if (action == IR_POWER) {
+            static uint64_t lastPowerCode = 0;
+            static uint32_t lastPowerTick = 0;
+            const uint32_t now = millis();
+            const bool repeated = irResults.repeat ||
+                (irResults.value == lastPowerCode &&
+                 static_cast<uint32_t>(now - lastPowerTick) < 400);
+            lastPowerCode = irResults.value;
+            lastPowerTick = now;
+            if (!repeated) togglePowerOutput();
             return;
           }
-          switch (target){
+#endif
+          if (config.bluetoothActive) {
+            if (action == IR_BLUETOOTH || action == IR_AST) config.toggleBluetooth();
+            return;
+          }
+          if (network.status != CONNECTED && network.status!=SDREADY && action!=IR_AST && action!=IR_BLUETOOTH) return;
+          if(action!=IR_AST && action!=IR_BLUETOOTH && display.mode()==LOST) return;
+
+                // Play/Stop wakes the screensaver without executing its action (unless exit is already in progress).
+       #if (BRIGHTNESS_PIN!=255)
+         const bool exitInProgress = waitingForPlayerExitFade;
+       #else
+         const bool exitInProgress = false;
+       #endif
+       if (action == IR_PLAY && !exitInProgress &&
+           (config.isScreensaver || display.mode() == SCREENSAVER || display.mode() == SCREENBLANK)) {
+         if (display.mode() == SCREENSAVER || display.mode() == SCREENBLANK) {
+           config.screensaverTicks = SCREENSAVERSTARTUPDELAY;
+           config.screensaverPlayingTicks = SCREENSAVERSTARTUPDELAY;
+           display.putRequest(NEWMODE, PLAYER);
+         }
+         if (player.isPaused()) player.toggle();
+         irResults.value = 0; // Сбрасываем текущее значение от дребезга
+         return;              // Выходим, прерывая дальнейшую обработку ИК-команды
+       }
+
+          // =================================================
+          switch (action){
             case IR_PLAY: {
-                irBlink();
-                if (display.mode() == NUMBERS) {
-                  display.putRequest(NEWMODE, PLAYER);
-                  player.sendCommand({PR_PLAY, display.numOfNextStation});
+                if (display.mode() != VOL) irBlink();
+                if(config.bluetoothActive) break;
+                if (player.isPaused()) {
                   display.numOfNextStation = 0;
+                  if (display.mode() != PLAYER) display.putRequest(NEWMODE, PLAYER);
+                  player.toggle();
+                  break;
+                }
+                if (display.mode() == NUMBERS) {
+                  const uint16_t station = display.numOfNextStation;
+                  display.putRequest(NEWMODE, PLAYER);
+                  display.numOfNextStation = 0;
+#if defined(DUMMYDISPLAY)
+                  player.sendCommand({PR_PLAY, station});
+#else
+                  display.putRequest(CLOSEPLAYLIST, station);
+#endif
                   break;
                 }
                 onBtnClick(1);
                 break;
               }
             case IR_PREV: {
-                player.prev();
+                if (!config.bluetoothActive) {
+                  if (display.mode() == STATIONS) controlsEvent(false);
+                  else player.prev(display.mode() != SCREENSAVER && display.mode() != SCREENBLANK);
+                }
                 break;
               }
             case IR_NEXT: {
-                player.next();
+                if (!config.bluetoothActive) {
+                  if (display.mode() == STATIONS) controlsEvent(true);
+                  else player.next(display.mode() != SCREENSAVER && display.mode() != SCREENBLANK);
+                }
                 break;
               }
             case IR_UP: {
-                controlsEvent(display.mode() == STATIONS ? false : true);
+                irUpDown(false);
                 irVolRepeat = 1;
                 break;
               }
             case IR_DOWN: {
-                controlsEvent(display.mode() == STATIONS ? true : false);
+                irUpDown(true);
                 irVolRepeat = 2;
                 break;
               }
@@ -301,7 +542,45 @@ void irLoop() {
                   display.numOfNextStation = 0;
                   break;
                 }
-                display.putRequest(NEWMODE, display.mode() == PLAYER ? STATIONS : PLAYER);
+              if (config.getMode() == PM_SDCARD) {
+                cycleSdPlaylistView();
+                break;
+              }
+                const displayMode_e currentMode = display.mode();
+                display.putRequest(NEWMODE,
+                    currentMode == PLAYER || currentMode == SCREENSAVER || currentMode == SCREENBLANK
+                        ? STATIONS : PLAYER);
+                break;
+              }
+              case IR_POWER: {
+                break;
+              }
+              case IR_SD_PLAYLISTS: {
+                cycleSdPlaylistView();
+                break;
+              }
+              case IR_SEEK_BACK: {
+                player.seekSDBy(-SD_SEEK_STEP_SECONDS);
+                break;
+              }
+              case IR_SEEK_FORWARD: {
+                player.seekSDBy(SD_SEEK_STEP_SECONDS);
+                break;
+              }
+              case IR_SD_PREV: {
+                navigateSdPlaylist(false);
+                break;
+              }
+              case IR_SD_NEXT: {
+                navigateSdPlaylist(true);
+                break;
+              }
+              case IR_PAUSE: {
+                player.pauseSD();
+                break;
+              }
+            case IR_BLUETOOTH: {
+                config.toggleBluetooth();
                 break;
               }
             case IR_0: {
@@ -350,7 +629,7 @@ void irLoop() {
                 break;
               }
           } /* switch (target) */
-          target=17;
+          target=IR_BUTTON_COUNT;
           break;
         } /* if(config.ircodes.irVals[target][j]==irResults.value) */
       }   /* for(int j=0; j<3; j++) */
@@ -360,6 +639,11 @@ void irLoop() {
 #endif // if IR_PIN!=255
 
 void onBtnLongPressStart(int id) {
+  // === FADER: сброс таймера при начале долгого нажатия ===
+  #if (BRIGHTNESS_PIN!=255)
+    faderReset();
+  #endif
+  // === /FADER ===
   switch ((controlEvt_e)id) {
     case EVT_BTNLEFT:
     case EVT_BTNRIGHT:
@@ -373,6 +657,11 @@ void onBtnLongPressStart(int id) {
 #       if defined(DUMMYDISPLAY) && !defined(USE_NEXTION)
         break;
 #       endif
+        if (id == EVT_ENCBTNB && config.getMode() == PM_SDCARD &&
+            display.mode() == STATIONS) {
+          toggleSdPlaylistSelectMode();
+          break;
+        }
         display.putRequest(NEWMODE, display.mode() == PLAYER ? STATIONS : PLAYER);
         break;
       }
@@ -423,6 +712,11 @@ boolean checklpdelay(int m, unsigned long &tstamp) {
 void onBtnDuringLongPress(int id) {
   if (network.status != CONNECTED && network.status!=SDREADY) return;
   if (checklpdelay(BTN_LONGPRESS_LOOP_DELAY, lpdelay)) {
+    // === FADER: сброс таймера при долгом нажатии ===
+    #if (BRIGHTNESS_PIN!=255)
+      faderReset();
+    #endif
+    // === /FADER ===
     switch ((controlEvt_e)id) {
       case EVT_BTNLEFT: {
           controlsEvent(false);
@@ -432,11 +726,13 @@ void onBtnDuringLongPress(int id) {
           controlsEvent(true);
           break;
         }
-      case EVT_BTNUP:
+            case EVT_BTNUP:
       case EVT_BTNDOWN: {
           if (display.mode() == PLAYER) {
             display.putRequest(NEWMODE, STATIONS);
           }
+
+
           if (display.mode() == STATIONS) {
             controlsEvent(id == EVT_BTNDOWN);
           }
@@ -481,7 +777,33 @@ void onBtnClick(int id) {
   bool passBnCenter = (controlEvt_e)id==EVT_BTNCENTER || (controlEvt_e)id==EVT_ENCBTNB || (controlEvt_e)id==EVT_ENC2BTNB;
   controlEvt_e btnid = static_cast<controlEvt_e>(id);
   pm.on_btn_click(btnid);
+#if defined(BLUETOOTH_ENABLED) && BLUETOOTH_ENABLED
+  if (btnid == EVT_ENCBTNB && display.mode() == LOST) {
+    config.toggleBluetooth();
+    return;
+  }
+#endif
   if (network.status != CONNECTED && network.status!=SDREADY && (controlEvt_e)id!=EVT_BTNMODE && !passBnCenter) return;
+  #if (BRIGHTNESS_PIN!=255)
+    const bool exitInProgress = waitingForPlayerExitFade;
+  #else
+    const bool exitInProgress = false;
+  #endif
+  if (passBnCenter && !exitInProgress &&
+      (display.mode() == SCREENSAVER || display.mode() == SCREENBLANK)) {
+    config.screensaverTicks = SCREENSAVERSTARTUPDELAY;
+    config.screensaverPlayingTicks = SCREENSAVERSTARTUPDELAY;
+    display.putRequest(NEWMODE, PLAYER);
+    #ifdef DSP_LCD
+      delay(200);
+    #endif
+    return;
+  }
+  // === FADER: сброс таймера при обычном клике ===
+  #if (BRIGHTNESS_PIN!=255)
+    faderReset();
+  #endif
+  // === /FADER ===
   switch (btnid) {
     case EVT_BTNLEFT: {
         controlsEvent(false);
@@ -490,20 +812,33 @@ void onBtnClick(int id) {
     case EVT_BTNCENTER:
     case EVT_ENCBTNB:
     case EVT_ENC2BTNB: {
-        if (display.mode() == NUMBERS) {
+        if (display.mode() == VOL) {
+          display.putRequest(NEWMODE, PLAYER);
+          break;
+        }
+               if (display.mode() == NUMBERS) {
           display.numOfNextStation = 0;
           display.putRequest(NEWMODE, PLAYER);
         }
-        if (display.mode() == PLAYER) {
+        if (display.mode() == PLAYER || exitInProgress) {
           player.toggle();
         }
-        if (display.mode() == SCREENSAVER || display.mode() == SCREENBLANK) {
-          display.putRequest(NEWMODE, PLAYER);
-          #ifdef DSP_LCD
-            delay(200);
-          #endif
-        }
         if (display.mode() == STATIONS) {
+
+          if (config.getMode() == PM_SDCARD && config.sdPlaylistSelectMode) {
+            const uint8_t selectedPlaylist = display.currentPlItem > 0 ?
+                display.currentPlItem - 1 : 0;
+            if (config.setSdPlaylist(selectedPlaylist)) {
+              display.currentPlItem = 1;
+              if (player.isRunning()) player.sendCommand({PR_PLAY, 1});
+              display.resetQueue();
+              display.putRequest(DRAWPLAYLIST, 1);
+              netserver.requestOnChange(GETINDEX, 0);
+            } else {
+              Serial.printf("##[ERROR]#\tInvalid SD playlist %u\n", selectedPlaylist);
+            }
+            break;
+          }
           display.putRequest(NEWMODE, PLAYER);
           #ifdef DSP_LCD
             delay(200);
@@ -539,6 +874,7 @@ void onBtnClick(int id) {
                 player.next();
               }
             }else{
+
               display.putRequest(NEWMODE, STATIONS);
             }
           }
@@ -559,10 +895,21 @@ void onBtnClick(int id) {
 }
 
 void onBtnDoubleClick(int id) {
+  // === FADER: сброс таймера при двойном клике ===
+  #if (BRIGHTNESS_PIN!=255)
+    faderReset();
+  #endif
+  // === /FADER ===
   if (display.mode() == SCREENSAVER || display.mode() == SCREENBLANK) {
     display.putRequest(NEWMODE, PLAYER);
     return;
   }
+  if ((controlEvt_e)id != EVT_ENCBTNB) return;
+#if defined(BLUETOOTH_ENABLED) && BLUETOOTH_ENABLED
+  if (display.mode() == PLAYER || display.mode() == BLUETOOTH || display.mode() == LOST) {
+    config.cycleSource();
+  }
+#else
   switch ((controlEvt_e)id) {
     case EVT_BTNLEFT: {
         if (display.mode() != PLAYER) return;
@@ -586,6 +933,7 @@ void onBtnDoubleClick(int id) {
     default:
         break;
   }
+#endif
 }
 void setIRTolerance(uint8_t tl){
   config.saveValue(&config.store.irtlp, tl);
