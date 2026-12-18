@@ -174,33 +174,46 @@ volatile uint8_t eyeFadeInTargetBl = 255;
 
   static uint32_t eyeFadeStartMs = 0;
   static uint32_t darkStartMs = 0;
+  static uint32_t lastOutStep = 0;
 
-  // Внешний флаг для AnalogVuWidget: true, когда экран полностью погас и готов к отрисовке лампы
+
+      // Внешний флаг для AnalogVuWidget: true, когда экран полностью погас и готов к отрисовке лампы
 volatile bool eyeReadyToDraw = false;
+extern volatile bool waitingForPlayerExitFade;
+volatile bool pendingSourceChange = false;
+volatile int pendingSourceMode = -1;
+volatile uint8_t pendingSourceSdAttempts = 1;
 static bool isEyeExiting = false;
 
 
 void tickFader() {
-      // --- Фаза 1: Плавное гашение экрана перед сменой режима + пауза в темноте ---
+
+                  // --- Фаза 1: Линейное плавное гашение экрана до 0 + короткая пауза в темноте ---
   if (isEyeFadingOut) {
-    static uint32_t lastOutStep = 0;
-    const uint32_t baseInterval = isEyeExiting ? 5 : 14;
-    const uint32_t outInterval = (!isEyeExiting && current_bl < 40) ? 28 : baseInterval;
-    const uint8_t outStep = 1;
-    if (current_bl > 1) {
-      if (millis() - lastOutStep >= outInterval) {
-        lastOutStep = millis();
-        current_bl = (current_bl > outStep + 1) ? (current_bl - outStep) : 1;
+    const uint32_t now = millis();
+    if (lastOutStep == 0) lastOutStep = now;
+
+    // Увеличенное время гашения: ~1.0 сек при выходе/смене источника, ~1.5 сек при входе в скринсейвер
+    const uint32_t outInterval = 8;
+    const uint8_t outStep      = 1;
+
+    if (current_bl > 0) {
+      if (now - lastOutStep >= outInterval) {
+        uint32_t steps = (now - lastOutStep) / outInterval;
+        lastOutStep += steps * outInterval;
+        uint32_t drop = steps * outStep;
+        current_bl = (current_bl > drop) ? (current_bl - drop) : 0;
         analogWrite(BRIGHTNESS_PIN, current_bl);
-        if (current_bl == 1) {
-          darkStartMs = millis();
+        if (current_bl == 0) {
+          darkStartMs = now;
         }
       }
     } else {
-      if (darkStartMs == 0) darkStartMs = millis();
-      const uint32_t darkHoldBeforeDraw = 100;
-      if (millis() - darkStartMs >= darkHoldBeforeDraw) {
+      if (darkStartMs == 0) darkStartMs = now;
+      const uint32_t darkHoldBeforeDraw = 80;
+      if (now - darkStartMs >= darkHoldBeforeDraw) {
         darkStartMs = 0;
+        lastOutStep = 0;
         isEyeFadingOut = false;
         eyeReadyToDraw = true;
       }
@@ -209,18 +222,26 @@ void tickFader() {
   }
 
 
-
     // --- Фаза 2: Выдержка в темноте после отрисовки + линейный розжиг ---
   if (isEyeFadingIn) {
-    const uint32_t darkHoldAfterDraw = isEyeExiting ? 250 : 350;
+    const bool isEyeLamp = !isEyeExiting &&
+                           (display.mode() == SCREENSAVER) &&
+                           (player.isRunning() || player.isPaused()) &&
+                           config.store.screensaverPlayingVu &&
+                           config.store.screensaverPlaying6E5C;
+
+    const uint32_t darkHoldAfterDraw = isEyeLamp ? 350 : (isEyeExiting ? 180 : 250);
     if (millis() - eyeFadeStartMs < darkHoldAfterDraw) {
       current_bl = 0;
       analogWrite(BRIGHTNESS_PIN, 0);
       return;
     }
 
-    const uint32_t stepInterval = isEyeExiting ? 5 : (!player.isRunning() ? 35 : 18);
+        // Лампа 6Е5С остаётся без изменений (18 мс / шаг 1).
+    // Для всех остальных переходов розжиг ~2.0 секунды (255 шагов * 8 мс = 2040 мс).
+    const uint32_t stepInterval = isEyeLamp ? 18 : 8;
     const uint8_t inStep        = 1;
+
 
     static uint32_t lastEyeStep = 0;
     if (millis() - lastEyeStep >= stepInterval) {
@@ -242,6 +263,8 @@ void tickFader() {
     }
     return;
   }
+
+
   // Удерживаем темноту, пока Display::loop() на Core 0 не завершит отрисовку нового режима
   if (eyeReadyToDraw) {
     current_bl = 0;
@@ -315,6 +338,7 @@ void startEyeTransition() {
   isEyeExiting = false;
   eyeReadyToDraw = false;
   darkStartMs = 0;
+  lastOutStep = 0;
   eyeFadeInTargetBl = map(config.store.brightness, 0, 100, 0, 255);
   eyeFadeStartMs = millis();
   isEyeFadingOut = true;
@@ -328,6 +352,7 @@ void startPlayerExitTransition() {
   isEyeExiting = true;
   eyeReadyToDraw = false;
   darkStartMs = 0;
+  lastOutStep = 0;
   eyeFadeInTargetBl = map(config.store.brightness, 0, 100, 0, 255);
   eyeFadeStartMs = millis();
   isEyeFadingOut = true;
@@ -344,12 +369,15 @@ void startBlankFadeOut() {
   isFading = false;
   isBrightening = false;
   isEyeFadingIn = false;
-  isEyeExiting = false;
+  isEyeExiting = true;
   eyeReadyToDraw = false;
   darkStartMs = 0;
+  lastOutStep = 0;
   eyeFadeStartMs = millis();
   isEyeFadingOut = true;
 }
+
+
 
 
 void startBlankWakeup() {
@@ -383,8 +411,8 @@ void startFaderWakeup(uint8_t targetBl) {
 
    void brightnessOn() {
     if (!config.store.faderon) return;
-    // Блокируем стандартный фейдер на ВСЕХ этапах перехода в лампу (гашение, пауза, отрисовка, розжиг)
-    if (isEyeFadingIn || isEyeFadingOut || eyeReadyToDraw) return;
+    // Блокируем стандартный фейдер на ВСЕХ этапах перехода (гашение, пауза, отрисовка, розжиг)
+    if (isEyeFadingIn || isEyeFadingOut || eyeReadyToDraw || waitingForPlayerExitFade) return;
     backlightTicker.detach();
     isFading = false;
     isBrightening = true;
@@ -433,11 +461,15 @@ void setEyeMorphBacklight(float morphLevel) {
     analogWrite(BRIGHTNESS_PIN, current_bl);
   }
 
-  void faderReset() {
+    void faderReset() {
+    // Не даём фейдеру вмешиваться в подсветку во время скринсейвера и плавного перехода
+    if (config.isScreensaver || display.mode() == SCREENSAVER || display.mode() == SCREENBLANK) return;
+    if (isEyeFadingOut || eyeReadyToDraw || isEyeFadingIn || waitingForPlayerExitFade) return;
     if (config.store.faderon && faderShouldBeActive) {
       brightnessOn();
     }
   }
+
 
   void player_on_track_change() {
     const bool eyeScreensaver =
@@ -501,7 +533,13 @@ if (display.mode() != SCREENSAVER && display.mode() != PLAYER && isEyeFadingIn &
   analogWrite(BRIGHTNESS_PIN, current_bl);
 }
 
-  if (isEyeFadingOut || eyeReadyToDraw) {
+  if (eyeReadyToDraw && pendingSourceChange) {
+    pendingSourceChange = false;
+    config.executePendingChangeMode(pendingSourceMode, pendingSourceSdAttempts);
+    return;
+  }
+
+  if (isEyeFadingOut || eyeReadyToDraw || isEyeFadingIn || waitingForPlayerExitFade || pendingSourceChange) {
     backlightTicker.detach();
     isFading = false;
     isBrightening = false;
@@ -510,6 +548,7 @@ if (display.mode() != SCREENSAVER && display.mode() != PLAYER && isEyeFadingIn &
   }
 
 if (blankScreenActive) {
+
   backlightTicker.detach();
   isFading = false;
   isBrightening = false;

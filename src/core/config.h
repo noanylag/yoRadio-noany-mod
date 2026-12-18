@@ -283,6 +283,9 @@ class Config {
     const char* realPlaylistPath();
     const char* realIndexPath();
     void changeMode(int newmode=-1, uint8_t sdAttempts=4);
+	   
+    void executePendingChangeMode(int newmode=-1, uint8_t sdAttempts=1);
+
     void toggleBluetooth();
     void cycleSource();
     uint16_t playlistLength();

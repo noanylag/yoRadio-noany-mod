@@ -499,13 +499,19 @@ if (newmode == PLAYER) {
     #ifdef META_MOVE
       _meta->moveBack();
     #endif
-    _meta->setAlign(metaConf.widget.align);
+        _meta->setAlign(metaConf.widget.align);
     _meta->setText(config.station.name);
     _nums->setText("");
+    if (returningFromScreensaver) {
+      #if !defined(DSP_LCD) && !defined(DSP_OLED) && defined(BRIGHTNESS_PIN) && BRIGHTNESS_PIN != 255
+        confirmEyeDrawn();
+      #endif
+    }
     config.isScreensaver = false;
     config.screensaverTicks = SCREENSAVERSTARTUPDELAY;
     config.screensaverPlayingTicks = SCREENSAVERSTARTUPDELAY;
     _pager->setPage(pages[PG_PLAYER], false, !returningFromVolume);
+
     if (returningFromScreensaver) {
       _time(true);
       if (!player.isRunning() && !player.isPaused()) {
@@ -526,17 +532,15 @@ if (newmode == PLAYER) {
       }
     #endif
 
-    #if !defined(DSP_LCD) && !defined(DSP_OLED) && defined(BRIGHTNESS_PIN) && BRIGHTNESS_PIN != 255
-      if (returningFromScreensaver) {
-        confirmEyeDrawn();
-      } else
-    #endif
-    if (config.store.faderon) {
-      display.wakeup();
-    } else {
-      config.setDspOn(config.store.dspon, false);
+        if (!returningFromScreensaver) {
+      if (config.store.faderon) {
+        display.wakeup();
+      } else {
+        config.setDspOn(config.store.dspon, false);
+      }
     }
     pm.on_display_player();
+
 
 }
 
@@ -795,11 +799,10 @@ void Display::loop() { static bool layoutIsPlaying = false, keepLayoutOnStart = 
       _swichMode(pendingFadeMode);
     } else if (waitingForPlayerExitFade && (_mode == SCREENSAVER || _mode == SCREENBLANK)) {
       _swichMode(PLAYER);
-    } else {
-      eyeReadyToDraw = false;
     }
   }
 #endif
+
 
 
 

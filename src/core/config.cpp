@@ -277,22 +277,13 @@ void Config::_setupVersion(){
 
 void Config::changeMode(int newmode, uint8_t sdAttempts){
 #if defined(USE_SD) || defined(USE_USB_HOST)
-
-  bool wasBluetooth = false;
-#if defined(BLUETOOTH_ENABLED) && BLUETOOTH_ENABLED
-  wasBluetooth = bluetoothActive;
-  if(wasBluetooth) setBluetoothMode(false);
-#endif
-  bool pir = player.isRunning();
   if(SDC_CS==255 && !config.store.usbHostMode) return;
-  if(getMode()==PM_SDCARD && pir) {
-    sdResumePos = player.getAudioFilePosition();
-  }
   if(network.status==SOFT_AP || (display.mode()==LOST && newmode!=PM_WEB && sdman.ready)){
     saveValue(&store.play_mode, static_cast<uint8_t>(PM_SDCARD));
     delay(50);
     ESP.restart();
   }
+  const bool pir = player.isRunning();
   const bool switchingFromPlayingSdToWeb =
       getMode() == PM_SDCARD &&
       (pir || player.status() == PLAYING) &&
@@ -303,24 +294,43 @@ void Config::changeMode(int newmode, uint8_t sdAttempts){
   }
 
 #if !defined(DSP_LCD) && !defined(DSP_OLED) && defined(BRIGHTNESS_PIN) && BRIGHTNESS_PIN != 255
+  extern volatile bool pendingSourceChange;
+  extern volatile int pendingSourceMode;
+  extern volatile uint8_t pendingSourceSdAttempts;
+  extern void startPlayerExitTransition();
   if (_bootDone) {
-    startBlankFadeOut();
-    const uint32_t fadeWaitStart = millis();
-    while (isEyeFadingOut && (millis() - fadeWaitStart) < 2500UL) {
-      tickFader();
-      vTaskDelay(pdMS_TO_TICKS(2));
-    }
+    if (pendingSourceChange) return; // Переход уже идёт
+    pendingSourceMode = newmode;
+    pendingSourceSdAttempts = sdAttempts;
+    pendingSourceChange = true;
+    startPlayerExitTransition(); // Мгновенно запускаем плавное гашение и НЕ блокируем поток!
+    return;
   }
 #endif
+  executePendingChangeMode(newmode, sdAttempts);
+#endif
+}
+
+void Config::executePendingChangeMode(int newmode, uint8_t sdAttempts){
+#if defined(USE_SD) || defined(USE_USB_HOST)
+  bool wasBluetooth = false;
+#if defined(BLUETOOTH_ENABLED) && BLUETOOTH_ENABLED
+  wasBluetooth = bluetoothActive;
+  if(wasBluetooth) setBluetoothMode(false);
+#endif
+  bool pir = player.isRunning();
+  if(getMode()==PM_SDCARD && pir) {
+    sdResumePos = player.getAudioFilePosition();
+  }
 
   if(!sdman.ready && newmode!=PM_WEB) {
-
     if(!sdman.start(sdAttempts)){
       Serial.println("##[ERROR]#\tSD Not Found");
       netserver.requestOnChange(GETPLAYERMODE, 0);
       sdman.stop();
 #if !defined(DSP_LCD) && !defined(DSP_OLED) && defined(BRIGHTNESS_PIN) && BRIGHTNESS_PIN != 255
-      if (_bootDone) startBlankWakeup();
+      extern void confirmEyeDrawn();
+      if (_bootDone) confirmEyeDrawn();
 #endif
       return;
     }
@@ -357,12 +367,17 @@ void Config::changeMode(int newmode, uint8_t sdAttempts){
   display.putRequest(NEWMODE, PLAYER);
   display.putRequest(NEWSTATION);
 #if !defined(DSP_LCD) && !defined(DSP_OLED) && defined(BRIGHTNESS_PIN) && BRIGHTNESS_PIN != 255
-  vTaskDelay(pdMS_TO_TICKS(45));
-  startBlankWakeup();
+  extern void confirmEyeDrawn();
+  const uint32_t drawWaitStart = millis();
+  while (display.mode() != PLAYER && (millis() - drawWaitStart) < 1000UL) {
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+  vTaskDelay(pdMS_TO_TICKS(80));
+  confirmEyeDrawn(); // Запускаем точно такой же плавный розжиг, как после аналоговых часов!
 #endif
-
 #endif
 }
+
 
 
 void Config::setBluetoothMode(bool active){
@@ -860,20 +875,24 @@ void Config::setScreensaverVuType(uint8_t val){
   }
 
   // Сценарии Б, В, Г: Смена типа скринсейвера на лету (1..4) через угасание -> перерисовку -> розжиг
-    #if !defined(DSP_OLED) && defined(BRIGHTNESS_PIN) && BRIGHTNESS_PIN != 255
-    extern volatile bool eyeReadyToDraw;
-    if (current_bl > 0) {
-      startBlankFadeOut();
-      const uint32_t fadeWaitStart = millis();
-      while (isEyeFadingOut && (millis() - fadeWaitStart) < 2500UL) {
-        tickFader();
-        vTaskDelay(pdMS_TO_TICKS(2));
-      }
-      eyeReadyToDraw = false;
-      current_bl = 0;
-      analogWrite(BRIGHTNESS_PIN, 0);
+    #if !defined(DSP_LCD) && !defined(DSP_OLED) && defined(BRIGHTNESS_PIN) && BRIGHTNESS_PIN != 255
+  extern volatile bool eyeReadyToDraw;
+  extern uint8_t current_bl;
+  if (_bootDone) {
+    startBlankFadeOut();
+    const uint32_t fadeWaitStart = millis();
+    while (isEyeFadingOut && (millis() - fadeWaitStart) < 3000UL) {
+      tickFader();
+      vTaskDelay(pdMS_TO_TICKS(5));
     }
-  #endif
+    // Фиксируем полную темноту на всё время монтирования и индексации SD-карты
+    isEyeFadingOut = false;
+    eyeReadyToDraw = true;
+    current_bl = 0;
+    analogWrite(BRIGHTNESS_PIN, 0);
+  }
+#endif
+
 
 
   isScreensaver = false;
